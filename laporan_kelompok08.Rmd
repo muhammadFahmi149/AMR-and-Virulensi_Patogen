@@ -1,0 +1,229 @@
+---
+title: "Analisis Ekspresi Diferensial Transkriptomik dan Klasifikasi Gen Resistensi Antimikroba Berbasis k-mer Random Forest pada Escherichia coli"
+subtitle: "Proyek Ujian Akhir Semester — Mata Kuliah Bioinformatika (Kelompok 8)"
+author: "Anggota 1 (NIM) | Anggota 2 (NIM) | Anggota 3 (NIM)"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    latex_engine: xelatex
+geometry: margin=2.3cm
+fontsize: 11pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.align = "center")
+# shortcut: baca .rds hasil 01_preprocessing.R agar Knit PDF selesai <5 detik tanpa unduh ulang GEO
+rds_path <- "data/processed/deseq2_results.rds"
+stopifnot(file.exists(rds_path))
+res_bundle <- readRDS(rds_path)
+deg_list   <- res_bundle$deg_list
+pca_data   <- res_bundle$pca_data
+pct_var    <- res_bundle$pct_var
+vst_mat    <- res_bundle$vst_mat
+col_data   <- res_bundle$col_data
+```
+
+# Pendahuluan dan Keterkaitan SDGs
+
+Resistensi antimikroba (*Antimicrobial Resistance* / AMR) merupakan ancaman kesehatan global yang mempersempit pilihan terapi antibiotik terhadap infeksi bakteri patogen seperti *Escherichia coli*. Pemahaman respons transkriptomik bakteri saat terpapar antibiotik diperlukan untuk mengidentifikasi jalur pertahanan molekuler—seperti aktivasi pompa efluks, mekanisme perbaikan DNA, dan regulasi metabolisme—yang menjadi dasar berkembangnya resistensi.
+
+Proyek Kelompok 8 menyelaraskan alur kerja bioinformatika dengan dua target Tujuan Pembangunan Berkelanjutan (*Sustainable Development Goals* / SDGs):
+
+- **SDG 3 (Kehidupan Sehat dan Sejahtera):** Memetakan profil ekspresi gen diferensial serta membangun klasifikasi cepat gen terkait AMR untuk mendukung pengendalian infeksi bakteri resistan.
+- **SDG 12 (Konsumsi dan Produksi yang Bertanggung Jawab):** Mendorong penggunaan antibiotik berbasis bukti molekuler dan menerapkan prinsip Sains Terbuka melalui kode reprodusibel, pencantuman nomor aksesi publik, serta sitasi dataset asli secara transparan.
+
+# Sumber Dataset dan Metodologi
+
+## Bagian Anggota 1: Akuisisi Dataset NCBI GEO (GSE220559)
+
+Data transkriptomik diperoleh dari repositori publik **NCBI Gene Expression Omnibus (GEO)** nomor aksesi **GSE220559** (*Escherichia coli* K-12 MG1655 terpapar 9 kelas antibiotik pada konsentrasi hambat 50%, Bie et al., 2023). Dataset memuat 33 sampel RNA-Seq (11 kondisi $\times$ 3 replikasi biologis) dengan 4.498 gen berformat *raw read counts*.
+
+```{r anggota1-download, eval=FALSE}
+# Dijalankan sekali pada tahap akuisisi (00_download_and_inspect.R)
+library(GEOquery)
+dir.create("data/raw/GSE220559", recursive = TRUE, showWarnings = FALSE)
+getGEOSuppFiles("GSE220559", baseDir = "data/raw", makeDirectory = TRUE)
+untar("data/raw/GSE220559/GSE220559_RAW.tar", exdir = "data/raw/GSE220559/extracted")
+```
+
+Untuk menghindari bias efek pelarut etanol (*chloramphenicol* dan *erythromycin*), pemodelan difokuskan pada **24 sampel** yang terdiri atas tujuh antibiotik larut air (*ceftazidime, ciprofloxacin, imipenem, kanamycin, mitomycin C, polymyxin E,* dan *tetracycline*) terhadap kontrol air (*water control*).
+
+```{r anggota1-deseq2, eval=FALSE}
+# Kode inti prapemrosesan & pemodelan DESeq2 (01_preprocessing.R)
+library(GEOquery)
+library(DESeq2)
+
+files    <- list.files("data/raw/GSE220559/extracted", pattern = "\\.txt\\.gz$", full.names = TRUE)
+gsms     <- sub("_.*", "", basename(files))
+gene_ids <- read.delim(files[1], check.names = FALSE)[[1]]
+
+# Gabung kolom ke-2 (raw integer readcount) dan pastikan urutan gen identik antar file
+count_mat <- sapply(files, function(f) {
+  d <- read.delim(f, check.names = FALSE)
+  stopifnot(identical(d[[1]], gene_ids))
+  as.integer(round(d[[2]]))
+})
+rownames(count_mat) <- gene_ids
+colnames(count_mat) <- gsms
+
+# Ekstrak metadata & kondisi (tahan terhadap spasi hilang pada GSM6806892)
+meta <- pData(getGEO("GSE220559", GSEMatrix = TRUE)[[1]])[, c("geo_accession", "title")]
+meta <- meta[match(colnames(count_mat), meta$geo_accession), ]
+raw_cond <- trimws(sapply(strsplit(meta$title, ","), `[`, 2))
+meta$condition <- gsub(" ", "_", sub("^treated with ", "", raw_cond))
+
+# Saring 7 antibiotik larut air + water_control (24 sampel)
+keep_samples <- !meta$condition %in% c("chloramphenicol", "erythromycin", "ethanol_control")
+count_sub <- count_mat[, keep_samples]
+col_data  <- data.frame(
+  condition = relevel(factor(meta$condition[keep_samples]), ref = "water_control"),
+  row.names = colnames(count_sub)
+)
+
+# Pemodelan Binomial Negatif (DESeq2), pra-penyaringan >=10 cacah di >=3 sampel
+dds <- DESeqDataSetFromMatrix(countData = count_sub, colData = col_data, design = ~ condition)
+dds <- DESeq(dds[rowSums(counts(dds) >= 10) >= 3, ])
+
+# Ekstrak hasil uji Wald + koreksi FDR (Benjamini-Hochberg) untuk 7 antibiotik
+abx_list <- setdiff(levels(col_data$condition), "water_control")
+deg_list <- setNames(lapply(abx_list, function(abx) {
+  df <- as.data.frame(results(dds, contrast = c("condition", abx, "water_control"), alpha = 0.05))
+  df$gene_id <- rownames(df)
+  df[!is.na(df$padj), ]
+}), abx_list)
+
+# Transformasi stabilisasi variansi (VST) untuk PCA & Clustered Heatmap
+vsd      <- vst(dds, blind = FALSE)
+vst_mat  <- assay(vsd)
+pca_data <- plotPCA(vsd, intgroup = "condition", returnData = TRUE)
+pct_var  <- round(100 * attr(pca_data, "percentVar"))
+```
+
+Output desain sampel yang masuk ke model `DESeq2` serta ringkasan jumlah gen terekspresi diferensial (DEG) per antibiotik pada ambang $|{\log_2 \text{FC}}| \ge 1$ dan $p_{\text{adj}} < 0{,}05$:
+
+```{r anggota1-summary}
+table(col_data$condition)
+
+deg_summary <- data.frame(
+  Antibiotik    = names(deg_list),
+  Total_Gen_Uji = sapply(deg_list, nrow),
+  Total_DEG     = sapply(deg_list, function(d) sum(d$padj < 0.05 & abs(d$log2FoldChange) >= 1)),
+  Upregulated   = sapply(deg_list, function(d) sum(d$padj < 0.05 & d$log2FoldChange >= 1)),
+  Downregulated = sapply(deg_list, function(d) sum(d$padj < 0.05 & d$log2FoldChange <= -1)),
+  row.names = NULL
+)
+knitr::kable(deg_summary, caption = "Ringkasan DEG signifikan (padj < 0,05 dan |log2FC| >= 1) terhadap kontrol air.")
+```
+
+## Bagian Anggota 2: Penyandian k-mer dan Klasifikasi Random Forest
+
+> *[Tambahkan kode unduh FASTA AMR (NCBI AMRFinderPlus/CARD) & non-AMR (CDS E. coli K-12), ekstraksi matriks frekuensi k-mer (`Biostrings::oligonucleotideFrequency`), split data latih/uji, serta pelatihan `ranger` Random Forest di sini.]*
+
+```{r anggota2-ml, eval=FALSE}
+# TODO Anggota 2: letakkan skrip penyandian k-mer dan pelatihan Random Forest di chunk ini
+```
+
+# Analisis Visual dan Interpretasi Biologis
+
+## Plot PCA (Anggota 1)
+
+```{r anggota1-pca-code, eval=FALSE}
+library(ggplot2)
+p_pca <- ggplot(pca_data, aes(PC1, PC2, color = condition)) +
+  geom_point(size = 3.5) +
+  labs(title = "PCA Transkriptomik E. coli K-12 (GSE220559)",
+       x = paste0("PC1: ", pct_var[1], "% variansi"),
+       y = paste0("PC2: ", pct_var[2], "% variansi")) +
+  theme_minimal(base_size = 13)
+ggsave("figures/pca_plot.png", p_pca, width = 8, height = 6, dpi = 300)
+```
+
+```{r fig-pca, echo=FALSE, out.width="88%", fig.cap="Plot PCA transkriptomik E. coli K-12 MG1655 berbasis 500 gen bervariansi tertinggi setelah transformasi VST (GSE220559)."}
+knitr::include_graphics("figures/pca_plot.png")
+```
+
+**Interpretasi Biologis:** Dua komponen utama pertama menjelaskan **62% variansi total** (PC1 = 45%, PC2 = 17%). Replikasi *water control* mengelompok sangat rapat di sisi kiri. Antibiotik penghambat sintesis dinding sel dari golongan beta-laktam (**ceftazidime** dan **imipenem**) membentuk klaster yang saling berdekatan di kuadran kiri bawah, menandakan respons transkriptomik yang serupa. Sebaliknya, penghambat sintesis protein menunjukkan pergeseran paling ekstrem: **kanamycin** ke kanan jauh (PC1 $\approx +48$, selaras dengan 2.573 DEG) dan **tetracycline** ke atas (PC2 $+25$ hingga $+33$). **Ciprofloxacin** (fluorokuinolon) terpisah tegas di kuadran kanan atas.
+
+## Volcano Plot: Ciprofloxacin vs Kontrol Air (Anggota 1)
+
+```{r anggota1-volcano-code, eval=FALSE}
+library(EnhancedVolcano)
+res_cip <- deg_list[["ciprofloxacin"]]
+p_vol <- EnhancedVolcano(
+  res_cip, lab = res_cip$gene_id, x = "log2FoldChange", y = "padj",
+  pCutoff = 0.05, FCcutoff = 1.0,
+  title = "Volcano Plot: Ciprofloxacin vs Kontrol Air",
+  subtitle = "Ambang |log2FC| >= 1 dan padj < 0.05"
+)
+ggsave("figures/volcano_plot.png", p_vol, width = 9, height = 7, dpi = 300)
+```
+
+```{r fig-volcano, echo=FALSE, out.width="92%", fig.cap="Volcano Plot perbandingan ekspresi gen E. coli pada paparan ciprofloxacin terhadap kontrol air (4.214 gen teruji)."}
+knitr::include_graphics("figures/volcano_plot.png")
+```
+
+```{r top10-cip}
+# Tampilkan 10 gen paling signifikan pada paparan ciprofloxacin
+res_cip <- deg_list[["ciprofloxacin"]]
+top10_cip <- head(res_cip[order(res_cip$padj), c("gene_id", "baseMean", "log2FoldChange", "padj")], 10)
+knitr::kable(top10_cip, digits = 4, row.names = FALSE,
+             caption = "10 gen dengan signifikansi tertinggi (padj terkecil) pada Ciprofloxacin vs Kontrol Air.")
+```
+
+**Interpretasi Biologis:** Paparan *ciprofloxacin* menghasilkan **1.614 DEG signifikan** dari 4.214 gen teruji. Pada kuadran kanan atas ($\log_2 \text{FC} > +4$ hingga $+7$), terlihat aktivasi masif dua sistem pertahanan molekuler utama *E. coli*:
+
+- **Operon resistensi multiobat (*marRAB*):** Gen `b1530` (*marR*), `b1531` (*marA*), dan `b1532` (*marB*) melonjak drastis. Protein MarA merupakan aktivator transkripsi utama yang memicu ekspresi pompa efluks multiobat (*AcrAB-TolC*) sekaligus menekan masuknya antibiotik melalui porin membran luar.
+- **Respons SOS perbaikan DNA:** Karena *ciprofloxacin* menghambat DNA girase dan menyebabkan patahan untai DNA, *E. coli* menginduksi secara ekstrem gen perbaikan DNA `b2699` (*recA*), `b2698` (*recX*), `b1061` (*dinI*), dan `b0958` (*sulA*) yang menghentikan sementara pembelahan sel selama perbaikan DNA berlangsung.
+
+## Clustered Heatmap Top 30 DEGs (Anggota 1)
+
+```{r anggota1-heatmap-code, eval=FALSE}
+library(pheatmap)
+top30   <- head(res_cip[order(res_cip$padj), "gene_id"], 30)
+hm_cols <- rownames(col_data)[col_data$condition %in% c("water_control", "ciprofloxacin")]
+pheatmap(
+  vst_mat[top30, hm_cols], scale = "row",
+  annotation_col = col_data[hm_cols, , drop = FALSE],
+  main = "Top 30 DEGs: Ciprofloxacin vs Kontrol Air",
+  filename = "figures/clustered_heatmap.png", width = 7, height = 9
+)
+```
+
+```{r fig-heatmap, echo=FALSE, out.width="82%", fig.cap="Clustered Heatmap 30 gen diferensial teratas (Z-score per baris dari nilai VST) antara sampel kontrol air dan ciprofloxacin."}
+knitr::include_graphics("figures/clustered_heatmap.png")
+```
+
+**Interpretasi Biologis:** Klasterisasi hierarkis kolom memisahkan secara sempurna ketiga replikasi kontrol air (`GSM6806890`–`GSM6806892`) dari ketiga replikasi *ciprofloxacin* (`GSM6806869`–`GSM6806871`), membuktikan konsistensi biologis tinggi. Klasterisasi baris membentuk dua blok ko-ekspresi kontras:
+
+- **Blok *Upregulated* (16 gen, biru ke merah):** Berisi gen pertahanan antibiotik dan perbaikan DNA (`b1530`/`marR`, `b1531`/`marA`, `b1532`/`marB`, `b2699`/`recA`, `b2698`/`recX`, `b1061`/`dinI`, `b0958`/`sulA`) serta transporter `b3127` (*garP*).
+- **Blok *Downregulated* (14 gen, merah ke biru):** Meliputi gen biosintesis asam amino aromatik `b0754` (*aroG*) dan metabolisme karbon `b1199`/`b1200` (*dhaL*/*dhaK*), mencerminkan *metabolic shutdown* di mana bakteri menekan pertumbuhan normal demi mengalokasikan energi ke perbaikan DNA dan efluks obat.
+
+## Evaluasi Model Klasifikasi k-mer Random Forest (Anggota 2)
+
+> *[TODO Anggota 2: tambahkan kode evaluasi kurva ROC-AUC (`pROC`), Confusion Matrix, plot Top 15 Feature Importance k-mer, beserta interpretasi performa model di sini.]*
+
+```{r anggota2-eval, eval=FALSE}
+# TODO Anggota 2: plot ROC-AUC, Confusion Matrix, dan Feature Importance
+```
+
+# Arsitektur Aplikasi R Shiny dan Proposisi Nilai Edu-Technoecopreneurship (Anggota 3)
+
+> *[TODO Anggota 3: cantumkan cuplikan kode inti UI/Server `app.R` (pemuatan `.rds`, slider reaktif `log2FC` & `padj`), tangkapan layar aplikasi, tautan aktif `shinyapps.io` & repositori GitHub, serta proposisi nilai Edu-Technoecopreneurship dan pernyataan Etika Sains Terbuka (SDG 12).]*
+
+```{r anggota3-shiny, eval=FALSE}
+# TODO Anggota 3: cuplikan arsitektur UI/Server app.R dan tautan publikasi
+```
+
+# Simpulan
+
+Analisis transkriptomik `DESeq2` pada dataset publik *E. coli* K-12 MG1655 (GSE220559) berhasil mengidentifikasi respons ekspresi diferensial terhadap tujuh kelas antibiotik. Plot PCA mengonfirmasi kesesuaian profil transkriptomik dengan mekanisme kerja obat, sedangkan Volcano Plot dan Clustered Heatmap pada paparan *ciprofloxacin* membuktikan aktivasi simultan operon resistensi multiobat (*marRAB*) dan respons perbaikan DNA SOS (*recA, recX, dinI, sulA*) disertai penekanan jalur metabolisme pertumbuhan (*aroG, dhaK/dhaL*). *[Lengkapi dengan ringkasan performa model Random Forest Anggota 2 dan purwarupa R Shiny Anggota 3 setelah selesai.]*
+
+# Daftar Pustaka
+
+1.  Bie, L., Zhang, M., Wang, J., Fang, M., Li, L., Xu, H., & Wang, M. (2023). Comparative Analysis of Transcriptomic Response of *Escherichia coli* K-12 MG1655 to Nine Representative Classes of Antibiotics. *Microbiology Spectrum*, 11(2), e00317-23. Dataset publik NCBI GEO: GSE220559.
+2.  Love, M. I., Huber, W., & Anders, S. (2014). Moderated estimation of fold change and dispersion for RNA-seq data with DESeq2. *Genome Biology*, 15(12), 550.
+3.  Blighe, K., Rana, S., & Lewis, M. (2026). *EnhancedVolcano: Publication-ready volcano plots with enhanced colouring and labeling*. Bioconductor.
+4.  Kolde, R. (2025). *pheatmap: Pretty Heatmaps*. CRAN R Package.
+5.  Kanehisa Laboratories. *KEGG Orthology (KO) — Escherichia coli K-12 MG1655* (eco00001). Diakses dari <https://www.kegg.jp/>.
